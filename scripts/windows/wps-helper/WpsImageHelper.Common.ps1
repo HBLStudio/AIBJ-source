@@ -1,0 +1,318 @@
+$ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSVersion.Major -le 5) {
+  Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Utility') -Force
+  Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Management') -Force
+}
+$script:HelperOfficialOrigin = 'https://example.invalid'
+$script:HelperStartupName = 'AIBJWpsImageHelper'
+$script:HelperRunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$script:HelperTaskValueName = 'AIBJWpsImageHelperTask'
+$script:HelperRootFiles = @(
+  'Start-AIBJWpsImageHelper.ps1', 'Set-AIBJWpsImageHelperStartup.ps1', 'Watch-AIBJWpsImageHelper.ps1',
+  'Uninstall-AIBJWpsImageHelper.ps1', 'WpsImageHelper.Common.ps1',
+  'Launch-AIBJWpsImageHelper.vbs', 'Uninstall-AIBJWpsImageHelper.vbs', 'WpsImageHelper.InstallDialog.ps1', '卸载图片助手.cmd', '使用说明.txt',
+  'current.json', 'installation.json', 'settings.json', 'test-context.json', 'stop-this-session.json'
+)
+
+function Get-HelperFullPath([string]$Path) {
+  if (-not [IO.Path]::IsPathRooted($Path) -or $Path -match '^[\\/]{2}|::') { throw '请使用本机绝对路径' }
+  $full = [IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
+  if ($full.Substring(2).Contains(':')) { throw '路径无效' }
+  $item = $full
+  while ($item) {
+    if (Test-Path -LiteralPath $item) {
+      if ((Get-Item -LiteralPath $item -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw '助手目录不允许使用链接或重定向路径' }
+    }
+    $parent = [IO.Path]::GetDirectoryName($item)
+    if ($parent -eq $item) { break }
+    $item = $parent
+  }
+  return $full
+}
+
+function Get-HelperChild([string]$Root, [string]$Relative) {
+  if (-not $Relative -or $Relative -match '(^[\\/]|:|(^|[\\/])\.\.?([\\/]|$))') { throw '安装包文件路径无效' }
+  $full = Get-HelperFullPath (Join-Path $Root $Relative)
+  if (-not $full.StartsWith($Root.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { throw '文件超出助手目录' }
+  return $full
+}
+
+function Get-HelperContext([string]$InstallRoot, [switch]$TestMode, [string]$TestRegistryFile) {
+  if (-not $InstallRoot) { $InstallRoot = Join-Path $env:LOCALAPPDATA 'AIBJ\WpsImageHelper' }
+  $root = Get-HelperFullPath $InstallRoot
+  foreach ($protected in @([IO.Path]::GetPathRoot($root), $env:USERPROFILE, $env:LOCALAPPDATA, $env:APPDATA, $env:TEMP, $env:SystemRoot, $env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+    if ($protected -and $root -eq $protected.TrimEnd('\')) { throw '不能将系统目录或用户目录作为助手安装目录' }
+  }
+  foreach ($protectedTree in @($env:SystemRoot, $env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+    if ($protectedTree -and $root.StartsWith($protectedTree.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { throw '请安装到当前用户的独立目录' }
+  }
+  $testContext = Get-HelperChild $root 'test-context.json'
+  if (Test-Path -LiteralPath $testContext) {
+    $saved = Get-Content -LiteralPath $testContext -Raw -Encoding UTF8 | ConvertFrom-Json
+    if (-not $TestRegistryFile) { $TestRegistryFile = $saved.registryFile }
+    $TestMode = $true
+  }
+  if ($TestRegistryFile -and -not $TestMode) { throw '隔离注册表文件必须同时指定 -TestMode' }
+  if ($TestMode) {
+    if (-not $TestRegistryFile) { throw '隔离测试必须指定 -TestRegistryFile' }
+    $registry = Get-HelperFullPath $TestRegistryFile
+    $realRoot = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'AIBJ\WpsImageHelper'))
+    if ($root -eq $realRoot -or $root.StartsWith($realRoot + '\', [StringComparison]::OrdinalIgnoreCase)) { throw '隔离测试不能使用真实安装目录' }
+    if ($registry.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) { throw '隔离注册表文件应放在安装目录之外' }
+    if ($registry -eq $root -or $registry -notlike '*.json') { throw '隔离注册表配置必须使用独立的 JSON 文件' }
+  } else { $registry = $null }
+  return @{ Root = $root; TestMode = [bool]$TestMode; RegistryFile = $registry }
+}
+
+function Read-HelperSettings([string]$Root) {
+  $file = Get-HelperChild $Root 'settings.json'
+  if (-not (Test-Path -LiteralPath $file)) { return @{ version = 1; trustedOrigins = @(); startAtLogin = $false } }
+  $settings = Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
+  if ($settings.version -ne 1 -or $settings.startAtLogin -isnot [bool] -or $settings.trustedOrigins -isnot [array]) { throw '图片助手设置无效，请保留原文件并检查' }
+  foreach ($origin in $settings.trustedOrigins) {
+    if ($origin -isnot [string] -or -not $origin) { throw '图片助手网站信任设置无效' }
+  }
+  $result = @{}
+  foreach ($property in $settings.PSObject.Properties) { $result[$property.Name] = $property.Value }
+  $result.trustedOrigins = @($settings.trustedOrigins)
+  return $result
+}
+
+function Enter-HelperSettingsLock([string]$Root) {
+  $file = Get-HelperChild $Root 'settings.json.lock'
+  try { return [IO.File]::Open($file, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
+  catch { throw '图片助手设置正由其他操作使用或无法写入，请稍后重试；原设置未更改' }
+}
+
+function Exit-HelperSettingsLock($Lock) {
+  if ($null -ne $Lock) {
+    $file = $Lock.Name
+    $Lock.Dispose()
+    Remove-Item -LiteralPath $file
+  }
+}
+
+function Resolve-HelperInstallRoot([string]$RequestedRoot) {
+  if (-not $RequestedRoot) { return '' }
+  $root = Get-HelperFullPath $RequestedRoot
+  if (Test-Path -LiteralPath (Get-HelperChild $root 'installation.json')) { return $root }
+  $parent = [IO.Path]::GetDirectoryName($root)
+  if ([IO.Path]::GetFileName($parent) -eq 'versions') {
+    $candidate = [IO.Path]::GetDirectoryName($parent)
+    $currentFile = Get-HelperChild $candidate 'current.json'
+    if (Test-Path -LiteralPath $currentFile) {
+      $current = Get-Content -LiteralPath $currentFile -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ((Get-HelperChild $candidate $current.directory) -eq $root) { return $candidate }
+    }
+  }
+  throw '未找到此版本对应的有效安装目录，请先安装图片助手'
+}
+
+function Write-HelperText([string]$Path, [string]$Text) {
+  $null = Get-HelperFullPath $Path
+  $tempFile = $Path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+  try {
+    $stream = [IO.File]::Open($tempFile, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try {
+      $bytes = [Text.UTF8Encoding]::new($false).GetBytes($Text)
+      $stream.Write($bytes, 0, $bytes.Length)
+      $stream.Flush($true)
+    } finally { $stream.Dispose() }
+    if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($tempFile, $Path, [NullString]::Value) }
+    else { [IO.File]::Move($tempFile, $Path) }
+  } finally {
+    if (Test-Path -LiteralPath $tempFile) { Remove-Item -LiteralPath $tempFile }
+  }
+}
+
+function Write-HelperJson([string]$Path, $Value) {
+  Write-HelperText $Path ($Value | ConvertTo-Json -Depth 12)
+}
+
+function Assert-HelperOwnedRoot($Context) {
+  $root = $Context.Root
+  $marker = Get-HelperChild $root 'installation.json'
+  if (-not (Test-Path -LiteralPath $marker)) { throw '未找到有效安装标记，请勿删除该目录' }
+  $data = Get-Content -LiteralPath $marker -Raw -Encoding UTF8 | ConvertFrom-Json
+  if ($data.app -ne 'aibj-wps-images' -or $data.installRoot -ne $root) { throw '安装目录与安装标记不符' }
+}
+
+function Get-HelperStartupValue($Context) {
+  if ($Context.TestMode) {
+    if (-not (Test-Path -LiteralPath $Context.RegistryFile)) { return $null }
+    $data = Get-Content -LiteralPath $Context.RegistryFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    return $data.AIBJWpsImageHelper
+  }
+  if (-not (Test-Path -LiteralPath $script:HelperRunKey)) { return $null }
+  $properties = Get-ItemProperty -LiteralPath $script:HelperRunKey
+  $property = $properties.PSObject.Properties[$script:HelperStartupName]
+  if ($null -eq $property) { return $null }
+  return $property.Value
+}
+
+function Set-HelperStartupValue($Context, $Value) {
+  if ($Context.TestMode) {
+    $data = @{}
+    if (Test-Path -LiteralPath $Context.RegistryFile) {
+      $existing = Get-Content -LiteralPath $Context.RegistryFile -Raw -Encoding UTF8 | ConvertFrom-Json
+      foreach ($property in $existing.PSObject.Properties) { $data[$property.Name] = $property.Value }
+    }
+    if ($null -eq $Value) { $data.Remove($script:HelperStartupName) }
+    else { $data[$script:HelperStartupName] = $Value }
+    Write-HelperJson $Context.RegistryFile $data
+  } elseif ($null -eq $Value) {
+    if ($null -ne (Get-HelperStartupValue $Context)) {
+      Remove-ItemProperty -LiteralPath $script:HelperRunKey -Name $script:HelperStartupName
+      if ($null -ne (Get-HelperStartupValue $Context)) { throw '无法移除当前用户启动项' }
+    }
+  } else {
+    if (-not (Test-Path -LiteralPath $script:HelperRunKey)) { New-Item -Path $script:HelperRunKey | Out-Null }
+    New-ItemProperty -LiteralPath $script:HelperRunKey -Name $script:HelperStartupName -PropertyType String -Value $Value -Force | Out-Null
+  }
+}
+
+function Get-HelperScheduledTaskName {
+  $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+  return 'AIBJ-WpsImageHelper-' + ($sid -replace '[^A-Za-z0-9_-]', '_')
+}
+
+function Get-HelperScheduledTaskValue($Context) {
+  if ($Context.TestMode) {
+    if (-not (Test-Path -LiteralPath $Context.RegistryFile)) { return $null }
+    $data = Get-Content -LiteralPath $Context.RegistryFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    return $data.PSObject.Properties[$script:HelperTaskValueName].Value
+  }
+  $taskName = Get-HelperScheduledTaskName
+  $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+  if (-not $task) { return $null }
+  return Export-ScheduledTask -TaskName $taskName
+}
+
+function Set-HelperScheduledTaskValue($Context, [bool]$Enabled, [string]$PreviousXml = '') {
+  if ($Context.TestMode) {
+    $data = @{}
+    if (Test-Path -LiteralPath $Context.RegistryFile) {
+      $existing = Get-Content -LiteralPath $Context.RegistryFile -Raw -Encoding UTF8 | ConvertFrom-Json
+      foreach ($property in $existing.PSObject.Properties) { $data[$property.Name] = $property.Value }
+    }
+    if ($Enabled) { $data[$script:HelperTaskValueName] = (Get-HelperChild $Context.Root 'Watch-AIBJWpsImageHelper.ps1') }
+    else { $data.Remove($script:HelperTaskValueName) }
+    Write-HelperJson $Context.RegistryFile $data
+    return
+  }
+  $taskName = Get-HelperScheduledTaskName
+  $existing = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+  if ($existing) {
+    $expected = Get-HelperChild $Context.Root 'Launch-AIBJWpsImageHelper.vbs'
+    if (-not ($existing.Actions | Where-Object { $_.Arguments -and $_.Arguments -match [regex]::Escape($expected) })) {
+      throw '同名的Windows登录任务不属于图片助手，未作修改'
+    }
+  }
+  if ($Enabled) {
+    if ($PreviousXml) {
+      Register-ScheduledTask -TaskName $taskName -Xml $PreviousXml -Force | Out-Null
+      return
+    }
+    $wscript = Join-Path $env:SystemRoot 'System32\wscript.exe'
+    $action = New-ScheduledTaskAction -Execute $wscript -Argument ('"' + (Get-HelperChild $Context.Root 'Launch-AIBJWpsImageHelper.vbs') + '" -Background -Wait')
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User ([Security.Principal.WindowsIdentity]::GetCurrent().Name)
+    $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'AIBJ图片助手登录启动与异常恢复' -Force | Out-Null
+  } elseif ($existing) {
+    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
+  }
+}
+
+function Start-HelperScheduledTask($Context) {
+  if ($Context.TestMode) { return }
+  $task = Get-ScheduledTask -TaskName (Get-HelperScheduledTaskName) -ErrorAction Stop
+  if ($task.State -ne 'Running') { Start-ScheduledTask -TaskName $task.TaskName }
+}
+
+function Get-HelperBackgroundLaunchArguments($Context) {
+  $launcher = Get-HelperChild $Context.Root 'Launch-AIBJWpsImageHelper.vbs'
+  if (-not (Test-Path -LiteralPath $launcher -PathType Leaf)) { throw '图片助手启动入口缺失，请重新安装' }
+  return '"' + $launcher + '" -Background'
+}
+
+function Start-HelperBackground($Context, [string]$StartupMode) {
+  if ($Context.TestMode) { return }
+  if ($StartupMode -eq 'CurrentUser') {
+    $wscript = Join-Path $env:SystemRoot 'System32\wscript.exe'
+    Start-Process -FilePath $wscript -ArgumentList (Get-HelperBackgroundLaunchArguments $Context) -WindowStyle Hidden
+  } else { Start-HelperScheduledTask $Context }
+}
+
+function Sync-HelperStartup($Context, [bool]$Enabled) {
+  $previousTask = Get-HelperScheduledTaskValue $Context
+  $previousRun = Get-HelperStartupValue $Context
+  if ($previousRun) {
+    $legacyLauncher = Get-HelperChild $Context.Root 'Launch-AIBJWpsImageHelper.vbs'
+    if ($previousRun -notmatch [regex]::Escape('"' + $legacyLauncher + '"')) { throw '同名的Windows登录启动项不属于图片助手，未作修改' }
+  }
+  $taskChanged = $false
+  $runWriteAttempted = $false
+  try {
+    try { Set-HelperScheduledTaskValue $Context $Enabled }
+    catch {
+      if (-not $Enabled -or $previousTask -or $_.FullyQualifiedErrorId -notmatch '^HRESULT 0x80070005,Register-ScheduledTask(?:,|$)') { throw }
+      $wscript = Join-Path $env:SystemRoot 'System32\wscript.exe'
+      $command = '"' + $wscript + '" ' + (Get-HelperBackgroundLaunchArguments $Context)
+      if ($command.Length -gt 260) { throw '当前用户启动命令过长，无法登记图片助手的后台启动' }
+      $runWriteAttempted = $true
+      Set-HelperStartupValue $Context $command
+      if ((Get-HelperStartupValue $Context) -cne $command) { throw '未能登记当前用户的图片助手启动项' }
+      return 'CurrentUser'
+    }
+    $taskChanged = $true
+    if ($Enabled -and -not $Context.TestMode) {
+      $registered = Get-ScheduledTask -TaskName (Get-HelperScheduledTaskName) -ErrorAction Stop
+      if (-not $registered -or -not $registered.Settings.Enabled) { throw 'Windows登录任务未能启用' }
+    }
+    $runWriteAttempted = $true
+    Set-HelperStartupValue $Context $null
+    if ($Enabled) { return 'ScheduledTask' }
+  } catch {
+    $failure = $_
+    $restoreErrors = @()
+    if ($taskChanged) {
+      try {
+        if ($Context.TestMode) { Set-HelperScheduledTaskValue $Context ([bool]$previousTask) }
+        elseif ($previousTask) { Set-HelperScheduledTaskValue $Context $true $previousTask }
+        else { Set-HelperScheduledTaskValue $Context $false }
+      } catch { $restoreErrors += $_.ToString() }
+    }
+    if ($runWriteAttempted) {
+      try { Set-HelperStartupValue $Context $previousRun } catch { $restoreErrors += $_.ToString() }
+    }
+    if ($restoreErrors.Count) { $failure.Exception.Data['AIBJStartupRollbackError'] = $restoreErrors -join [Environment]::NewLine }
+    throw $failure
+  }
+}
+
+function Get-HelperMenuDirectory($Context) {
+  if ($Context.TestMode) { return Join-Path ([IO.Path]::GetDirectoryName($Context.RegistryFile)) 'isolated-menu' }
+  return [Environment]::GetFolderPath('Programs')
+}
+
+function Assert-HelperStopped($Context) {
+  if ($Context.TestMode) { return }
+  $health = $null
+  try { $health = Invoke-RestMethod -Uri 'http://127.0.0.1:8794/health' -TimeoutSec 2 } catch {}
+  if ($health -and $health.app -eq 'aibj-wps-images') { throw '请先从图片助手管理页主动退出助手，再重试；安装和卸载不会强制关闭助手' }
+  $deadline = [DateTime]::UtcNow.AddSeconds(20)
+  while ($true) {
+    $mutex = New-Object Threading.Mutex($false, 'Local\AIBJWpsImageHelperSupervisor')
+    $ownsMutex = $false
+    try {
+      try { $ownsMutex = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $ownsMutex = $true }
+      if ($ownsMutex) { return }
+    } finally {
+      if ($ownsMutex) { $mutex.ReleaseMutex() }
+      $mutex.Dispose()
+    }
+    if ([DateTime]::UtcNow -ge $deadline) { throw '图片助手后台看护器尚未退出，请稍后重试' }
+    Start-Sleep -Milliseconds 250
+  }
+}

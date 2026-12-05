@@ -1,0 +1,44 @@
+{
+	admin off
+	auto_https off
+}
+
+:8080 {
+	encode zstd gzip
+	root * /srv
+	header {
+		defer
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		Content-Security-Policy "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; object-src 'none'; form-action 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self'"
+		X-Frame-Options DENY
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+	}
+
+	@api path /api /api/* /healthz /readyz
+	handle @api {
+		reverse_proxy api:8790 {
+			flush_interval -1
+		}
+	}
+
+	handle /assets/* {
+		file_server
+	}
+
+	@xlsx path *.xlsx
+	handle @xlsx {
+		header {
+			defer
+			Content-Disposition attachment
+			Content-Type application/octet-stream
+		}
+		file_server
+	}
+
+	handle {
+		try_files {path} /index.html
+		file_server
+	}
+}
